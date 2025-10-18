@@ -48,7 +48,3 @@ Contains the **algorithm code** for traning a PDSensing model.
     <img src="pic/ui-review.jpg" style="width:25%;">
   </div>
 </div>
-
-
-## Email
-If you have any questions, please email to: [chen.11773@osu.edu](mailto:chen.11773@osu.edu)
