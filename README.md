@@ -1,16 +1,6 @@
 # CTPAgent
 
-## Abstract
-
-**Background:** Clinical trials may end early because of poor recruitment, safety concerns, or lack of efficacy. Trial protocols alone provide limited information about the availability of eligible participants and prior evidence on the study drug.
-
-**Objective:** We aimed to determine whether combining trial protocols with electronic health records and pharmacological evidence could improve prediction of clinical trial outcomes across phases I, II, and III.
-
-**Methods:** We developed CTPAgent, a multiagent framework that retrieves information on eligible participants, adverse drug events, and drug mechanisms of action. An outcome predictor combines these signals, and a reasoning agent generates a report. We evaluated the framework on 26,732 drug trials from ClinicalTrials.gov in the TrialPanorama database. We compared models by phase and summarized performance over 100 bootstrap samples of the test set.
-
-**Results:** For phases I, II, and III, respectively, the areas under the receiver operating characteristic curve were 0.881, 0.904, and 0.906 for recruitment, 0.620, 0.536, and 0.472 for safety, and 0.648, 0.625, and 0.666 for efficacy. For overall trial outcomes, the corresponding values were 0.832, 0.837, and 0.836. CTPAgent achieved higher discrimination than the comparison models in all three phases; the best comparison model achieved 0.665, 0.654, and 0.706. Most of the gain came from the cohort retrieval agent.
-
-**Conclusions:** CTPAgent predicted recruitment more accurately than safety or efficacy. The cohort retrieval agent accounted for most of the improvement in overall discrimination, and the safety and efficacy agents added smaller gains in phases II and III. Prospective evaluation is needed to determine whether the reports improve trial planning.
+CTPAgent predicts clinical trial outcomes with a multi-agent framework. A cohort retrieval agent, an adverse drug event (ADE) retrieval agent, and a mechanism of action (MOA) retrieval agent assess recruitment, safety, and efficacy; an outcome predictor combines them; and a reasoning agent writes a report that explains the prediction. All agents run on a local large language model.
 
 ## Requirements
 
@@ -79,14 +69,6 @@ python train_predictor.py --tag no_ehr  --ehr_feature_set none       # target ac
 
 Without the files, the accrual predictor uses the trial's diseases, eligibility criteria, and target accrual. When EHR
 features are used, the Reasoning Agent also receives the trial's cohort summary.
-
-## Evaluation
-
-Test trials are those that started on or after January 1, 2014; trials completed before that date are split 9:1
-into training and validation sets. F1, PR-AUC (average precision), and ROC-AUC are reported as mean ± SD over 100
-bootstrap resamples of the test set; the F1 threshold is chosen on the validation set (`utils/evaluation.py`).
-For the factor tasks, positives are successful trials and negatives are trials terminated for enrollment issues,
-safety issues, or lack of efficacy, so the positive class is large; report its prevalence alongside F1 and PR-AUC.
 
 ## Example of user interface
 
