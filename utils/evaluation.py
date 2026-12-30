@@ -1,49 +1,56 @@
-from sklearn.metrics import roc_auc_score, f1_score, average_precision_score, precision_score, recall_score, accuracy_score
+"""Metrics used for every table: bootstrap mean ± SD, validation-chosen F1 threshold, paired bootstrap CIs."""
 import numpy as np
-import pdb
+from sklearn.metrics import average_precision_score, f1_score, roc_auc_score
 
-def find_the_best_threshold(pred, label):
-    best_threshold = 0
-    best_f1 = 0
-    for threshold in np.arange(0, 1, 0.1):
-        pred_label = pred.copy()
-        pred_label[pred_label >= threshold] = 1
-        pred_label[pred_label < threshold] = 0
-        f1score = f1_score(label, pred_label)
-        if f1score > best_f1:
-            best_f1 = f1score
-            best_threshold = threshold
-    return best_threshold
 
-def bootstrap_evaluate(pred, label, sample_num=100):
-    roc_auc_list, prauc_score_list, f1score_list = [], [], []
-    for _ in range(sample_num):
-        idx = np.random.choice(len(label), len(label), replace=True)
-        pred_sample = pred[idx]
-        label_sample = label[idx]
-        res = evaluate(pred_sample, label_sample, find_best_threshold=True)
-        roc_auc_list.append(res['roc_auc'])
-        prauc_score_list.append(res['pr_auc'])
-        f1score_list.append(res['f1'])
-    print("PR-AUC   mean: "+str(np.mean(prauc_score_list))[:6], "std: "+str(np.std(prauc_score_list))[:6])
-    print("F1       mean: "+str(np.mean(f1score_list))[:6], "std: "+str(np.std(f1score_list))[:6])
-    print("ROC-AUC  mean: "+ str(np.mean(roc_auc_list))[:6], "std: " + str(np.std(roc_auc_list))[:6])
-    return {'roc_auc': np.mean(roc_auc_list), 'pr_auc': np.mean(prauc_score_list), 'f1': np.mean(f1score_list)}
+def metrics(y, p, thr, n_boot=100, seed=0):
+    """F1 (at thr), PR-AUC (average precision), and ROC-AUC as mean ± SD over n_boot test resamples."""
+    y, p = np.asarray(y).astype(int), np.asarray(p)
+    rng = np.random.default_rng(seed)
+    rows = []
+    for _ in range(n_boot):
+        i = rng.integers(0, len(y), len(y))
+        if y[i].min() == y[i].max():
+            continue
+        rows.append((f1_score(y[i], p[i] >= thr), average_precision_score(y[i], p[i]), roc_auc_score(y[i], p[i])))
+    out = dict(n=int(len(y)), pos=int(y.sum()), neg=int(len(y) - y.sum()), threshold=float(thr))
+    if not rows:  # only one class in the test subset: nothing can be scored
+        return out
+    r = np.array(rows)
+    for j, k in enumerate(["f1", "pr_auc", "roc_auc"]):
+        out[k], out[k + "_sd"] = float(r[:, j].mean()), float(r[:, j].std())
+    out["roc_auc_point"] = float(roc_auc_score(y, p))
+    return out
 
-def evaluate(pred, label, find_best_threshold=False):
-    if isinstance(pred, list):
-        pred = np.array(pred)
-    if isinstance(label, list):
-        label = np.array(label)
-    label = label.astype(int)
 
-    roc_auc = roc_auc_score(label, pred)
-    prauc_score = average_precision_score(label, pred)
-    pred_label = pred.copy()
-    threshold = 0.5
-    if find_best_threshold:
-        threshold = find_the_best_threshold(pred, label)
-    pred_label[pred_label >= threshold] = 1
-    pred_label[pred_label < threshold] = 0
-    f1score = f1_score(label, pred_label)
-    return {'pr_auc': prauc_score, 'f1': f1score, 'roc_auc': roc_auc}
+def subgroup_auc(y, p, completed):
+    """ROC-AUC of success vs completed-without-success, and of success vs terminated."""
+    y, p, completed = np.asarray(y).astype(int), np.asarray(p), np.asarray(completed).astype(bool)
+    out = {}
+    for k, m in (("success_vs_completed_negative", completed), ("success_vs_terminated", (y == 1) | ~completed)):
+        if len(set(y[m])) == 2:
+            out[k] = float(roc_auc_score(y[m], p[m]))
+    return out
+
+
+def best_threshold(y, p):
+    """Threshold in 0.05, 0.10, ..., 0.95 with the highest F1 (applied to the validation split only)."""
+    y = np.asarray(y).astype(int)
+    if y.min() == y.max():
+        return 0.5
+    grid = np.arange(0.05, 0.96, 0.05)
+    return float(grid[int(np.argmax([f1_score(y, p >= t) for t in grid]))])
+
+
+def paired_bootstrap(y, p, q, n=1000, seed=0):
+    """95% CI of ROC-AUC(p) - ROC-AUC(q) over paired test resamples."""
+    y, p, q = np.asarray(y).astype(int), np.asarray(p), np.asarray(q)
+    rng = np.random.default_rng(seed)
+    d = []
+    for _ in range(n):
+        i = rng.integers(0, len(y), len(y))
+        if y[i].min() == y[i].max():
+            continue
+        d.append(roc_auc_score(y[i], p[i]) - roc_auc_score(y[i], q[i]))
+    lo, hi = np.percentile(d, [2.5, 97.5])
+    return dict(diff=float(roc_auc_score(y, p) - roc_auc_score(y, q)), ci_low=float(lo), ci_high=float(hi))

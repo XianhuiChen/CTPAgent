@@ -1,229 +1,151 @@
-import os
-os.environ['CUDA_VISIBLE_DEVICES'] = '0' 
+"""Step 5 (GPU): train and evaluate CTPAgent, pooled over phases I-III; test is scored per phase.
 
-import torch
-import pandas as pd
+Stage 1: each agent's factor predictor is trained on its own factor task
+         (a: accrual, s: safety, f: efficacy; positives = successful trials, negatives = trials terminated for
+         that reason, all other trials excluded).                                              -> Table 3
+Stage 2: for every subset of the agents, the outcome predictor is trained end to end, starting from the
+         stage-1 factor predictors.                                                            -> Tables 4-5
+Model selection: lowest validation loss. The F1 threshold is chosen on validation, never on test.
+
+EHR: if <data_dir>/phase_<P>_ehr_only.csv exist, the cohort agent also gets EHR cohort features
+(--ehr_feature_set compact|all; none = target accrual only). Without the files it uses target accrual only.
+Target accrual enters only through the cohort agent; the trial encoder and the ADE/MOA agents never see it.
+
+usage:
+  python train_predictor.py --tag main                                   # 3 agents, design + precedent tokens, all 8 subsets
+  python train_predictor.py --tag main --ehr_feature_set all             # same, with every EHR feature (if EHR files exist)
+  python train_predictor.py --tag smoke --epochs 1 --max_rows 120 --only_full
+Outputs: out/runs/<tag>/{metrics.json, run_config.json, pred_factor_<task>.csv, pred_ctp_<agents>.csv,
+         factor_<a|s|f>.pt, ctp_<agents>.pt}; metrics keys look like "ctp_a+s+f/phase_II".
+"""
 import argparse
-import sys
-sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+import copy
+import itertools
+import json
+import os
+import time
 
-from utils.data import TrialDataset
-from models.predictor import AccrualPredictor, SafetyPredictor, EfficacyPredictor, CTPPredictor
-from utils.save_model import load_model, save_model
-from utils.evaluation import evaluate, bootstrap_evaluate
+import numpy as np
+import torch
 
-
-parser = argparse.ArgumentParser()
-parser.add_argument('-e', '--epoch', type=int, default=30, help='Number of epochs')
-parser.add_argument('--phase', type=str, default='II', help='phase I, II, III')
-parser.add_argument('--task', type=str, default='CTP', help='task: Accrual, Safety, Efficacy, CTP')
-parser.add_argument('--checkpoint_dir', type=str, default='./checkpoint', help='path to check pioint directory')
-parser.add_argument('--data_dir', type=str, default='/home/xianhui/clinical-trial-outcome-prediction', help='path to data directory')
-parser.add_argument('--lr', type=float, default=0.0001, help='learning rate')
-opt = parser.parse_args()
+from config import DATA_DIR, OUT_DIR
+from models import CTPPredictor, make_factor
+from utils.data import AGENT_TASK, PHASES, PooledData
+from utils.evaluation import best_threshold, metrics, subgroup_auc
 
 
-def train_eval(train_loader, device, model, optimizer, p_dict, phase='train'):
-    if phase == 'train':
-        for k in model:
-            model[k].train()
-    else:
-        for k in model:
-            model[k].eval()
-    if p_dict['task'] == 'Accrual':
-        key = 'accrual_predictor'
-    elif p_dict['task'] == 'Safety':
-        key = 'safety_predictor'
-    elif p_dict['task'] == 'Efficacy':
-        key = 'efficacy_predictor'
-    elif p_dict['task'] == 'CTP':
-        key = 'ctp_predictor'
-        model['accrual_predictor'].eval()
-        model['safety_predictor'].eval()
-        model['efficacy_predictor'].eval()
-    pred_list, label_list = [], []
-    loss = []
-    reward_res = []
-    device = p_dict['device']
-    
-    try:
-        for i, batch in enumerate(train_loader):
+def run_epoch(model, data, df, label, forward, opt=None, bs=32, seed=0):
+    train = opt is not None
+    model.train(train)
+    idx = np.arange(len(df))
+    if train:
+        np.random.default_rng(seed).shuffle(idx)
+    preds, losses = np.zeros(len(df)), []
+    for s in range(0, len(idx), bs):
+        j = idx[s:s + bs]
+        sub = df.iloc[j]
+        y = torch.tensor(sub[label].values, dtype=torch.float, device=data.device)
+        with torch.set_grad_enabled(train):
+            p = forward(model, data.batch(sub)).clamp(1e-6, 1 - 1e-6)
+            loss = torch.nn.functional.binary_cross_entropy(p, y)
+        if train:
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+        preds[j] = p.detach().cpu().numpy()
+        losses.append(loss.item() * len(j))
+    return sum(losses) / len(df), preds
 
-            optimizer[key].zero_grad()
-            if p_dict['task'] == 'Accrual':
-                nctid = batch[0]
-                label = batch[1].to(device)
-                ehr = batch[2].to(device)
-                smiless = batch[3]
-                icdcodes = batch[4]
-                criteria = batch[5]
-                target_accrual = batch[6].to(device)
-                pred = model[key](nctid, ehr, icdcodes, target_accrual)
-            elif p_dict['task'] == 'Safety' or p_dict['task'] == 'Efficacy':
-                nctid = batch[0]
-                label = batch[1].to(device)
-                smiless = batch[2]
-                icdcodes = batch[3]
-                criteria = batch[4]
-                pred = model[key](nctid, smiless, icdcodes)
-            elif p_dict['task'] == 'CTP':
-                nctid = batch[0]
-                label = batch[1].to(device)
-                ehr = batch[2].to(device)
-                smiless = batch[3]
-                icdcodes = batch[4]
-                criteria = batch[5]
-                target_accrual = batch[6].to(device)
-                year = batch[7].to(device)
-                if phase == 'test':
-                    outcome = True
-                else:
-                    outcome = False
-                pred = model[key](nctid, ehr, smiless, icdcodes, target_accrual, year, criteria, report = outcome)
-            
-            loss_fn = torch.nn.BCELoss()
-            # loss_fn = TAMELoss()
-            pred = pred.squeeze()
-            pred = pred.view(-1)
-            label = label.view(-1)
-            try:
-                loss_accrual = loss_fn(pred, label)
-            except:
-                print(pred)
-                print(nctid, ehr, icdcodes, target_accrual)
-            loss_total = loss_accrual
-            if phase == 'train':
-                loss_total.backward()
-                optimizer[key].step()
-            pred_list.append(pred.detach().cpu())
-            label_list.append(label.detach().cpu())
-            loss.append(loss_total.item())
-    except TypeError as e:
-        pass
-    pred_list = torch.cat(pred_list, dim=0).numpy()
-    label_list = torch.cat(label_list, dim=0).numpy()
-    avg_loss = sum(loss) / len(loss)
-    
-    if phase != 'train':   
-        if phase == 'valid':
-            if avg_loss < p_dict.get('best_valid_loss', float('inf')):
-                p_dict['best_valid_loss'] = avg_loss
-                p_dict['best_epoch'] = p_dict['epoch']
-                save_model(p_dict, model, optimizer, keys=p_dict['key'], phase=opt.phase)
-                print(f"Best model saved at epoch {p_dict['epoch']} with loss {avg_loss:.4f}")
-        if phase == 'test':
-                bootstrap_evaluate(pred_list, label_list)
-    return avg_loss
 
+def fit(model, data, label, forward, epochs, lr, name):
+    d = {s: df[df[label].notna()].reset_index(drop=True) for s, df in data.d.items()}
+    opt = torch.optim.Adam(model.parameters(), lr)
+    best, best_state, t0 = float("inf"), None, time.time()
+    for ep in range(epochs):
+        tl, _ = run_epoch(model, data, d["train"], label, forward, opt, seed=ep)
+        vl, _ = run_epoch(model, data, d["valid"], label, forward)
+        if vl < best:
+            best, best_state = vl, copy.deepcopy(model.state_dict())
+        print(f"[{name}] epoch {ep} train {tl:.4f} valid {vl:.4f} best {best:.4f} ({time.time() - t0:.0f}s)", flush=True)
+    model.load_state_dict(best_state)
+    _, pv = run_epoch(model, data, d["valid"], label, forward)
+    _, pt = run_epoch(model, data, d["test"], label, forward)
+    thr = best_threshold(d["valid"][label].values, pv)
+    te = d["test"].assign(y=d["test"][label].values, pred=pt)
+    res = {}
+    for ph in PHASES:
+        x = te[te.ph == ph]
+        if len(x) and x.y.nunique() == 2:
+            r = metrics(x.y.values, x.pred.values, thr)
+            r.update(subgroup_auc(x.y.values, x.pred.values, x.status.values == "completed"))
+            res[ph] = r
+    return res, te[["nctid", "ph", "label", "status", "normalized_reason", "y", "pred"]]
 
 
 def main():
-    # load data
-    bs = 16
-    p_dict = {}
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--agents", default="a,s,f", help="any of a (cohort), s (ADE/safety), f (MOA/efficacy)")
+    ap.add_argument("--extras", default="design,hist", help="extra trial-encoder tokens: design, hist (precedents)")
+    ap.add_argument("--ehr_feature_set", default="compact", choices=["none", "compact", "all"],
+                    help="EHR features for the cohort agent; used only if phase_<P>_ehr_only.csv exist")
+    ap.add_argument("--data_dir", default=DATA_DIR)
+    ap.add_argument("--out_dir", default=OUT_DIR)
+    ap.add_argument("--epochs", type=int, default=30)
+    ap.add_argument("--lr", type=float, default=1e-4)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--tag", default="main")
+    ap.add_argument("--max_rows", type=int, default=0, help="smoke test only")
+    ap.add_argument("--only_full", action="store_true", help="stage 2 for the full agent set only")
+    a = ap.parse_args()
+    torch.manual_seed(a.seed)
+    np.random.seed(a.seed)
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    extras = [x for x in a.extras.split(",") if x]
+    agents = [x for x in a.agents.split(",") if x]
+    data = PooledData(extras, device, a.max_rows, a.data_dir, a.out_dir, a.ehr_feature_set)
+    run = os.path.join(a.out_dir, "runs", a.tag)
+    os.makedirs(run, exist_ok=True)
+    json.dump(dict(vars(a), ehr_columns=data.ehr_cols, extra_dims=data.extra_dims), open(os.path.join(run, "run_config.json"), "w"), indent=1)
+    res_path = os.path.join(run, "metrics.json")
+    res = json.load(open(res_path)) if os.path.exists(res_path) else {}
 
-    p_dict['phase'] = opt.phase
-    p_dict['train_accrual'] = opt.train_accrual
-    start_epoch = 0
-    p_dict['model_folder'] = opt.checkpoint_dir 
-    # + f"/ablation"
-    if not os.path.exists(p_dict['model_folder']):
-        os.makedirs(p_dict['model_folder'])
-    p_dict['epoch'] = start_epoch
+    states = {}
+    for ag in agents:                                   # stage 1
+        task = AGENT_TASK[ag]
+        st = os.path.join(run, f"factor_{ag}.pt")
+        if os.path.exists(st):                           # resume
+            states[ag] = torch.load(st)
+            continue
+        m = make_factor(ag, data.codes, device, data.ehr_dim)
+        r, pred = fit(m, data, f"{task}_label", lambda mod, b: mod(b)[1], a.epochs, a.lr, f"factor/{task}")
+        for ph, v in r.items():
+            res[f"factor_{task}/phase_{ph}"] = v
+        pred.to_csv(os.path.join(run, f"pred_factor_{task}.csv"), index=False)
+        states[ag] = copy.deepcopy(m.state_dict())
+        torch.save(states[ag], st)
+        json.dump(res, open(res_path, "w"), indent=1)
 
-    train_file = os.path.join(opt.data_dir, f"phase_{opt.phase}_cohort_count_train.csv")
-    valid_file = os.path.join(opt.data_dir, f"phase_{opt.phase}_cohort_count_valid.csv")
-    test_file = os.path.join(opt.data_dir, f"phase_{opt.phase}_cohort_count_test.csv")
-
-    df_train = pd.read_csv(train_file)
-    df_valid = pd.read_csv(valid_file)
-    df_test = pd.read_csv(test_file)
-
-
-    if opt.task in ['Accrual', 'CTP']:
-        if opt.task == 'Accrual':
-            keys = ['accrual_predictor']
-        else:
-            keys = ['ctp_predictor']
-        train_data = TrialDataset(df_train, split='train', task=opt.task)
-        valid_data = TrialDataset(df_valid, split='valid', task=opt.task, scaler=train_data.scaler)
-        test_data = TrialDataset(df_test, split='test', task=opt.task, scaler=train_data.scaler)
-    elif opt.task in ['Safety', 'Efficacy']:
-
-        if opt.task == 'Safety':
-            keys = ['safety_predictor']
-        else:
-            keys = ['efficacy_predictor']
-        train_data = TrialDataset(df_train, split='train', task=opt.task)
-        valid_data = TrialDataset(df_valid, split='valid', task=opt.task)
-        test_data = TrialDataset(df_test, split='test', task=opt.task)
-
-    p_dict['task'] = opt.task
-    p_dict['key'] = keys
-    
-    train_loader = torch.utils.data.DataLoader(train_data, batch_size=bs, shuffle=True, collate_fn=None)
-    valid_loader = torch.utils.data.DataLoader(valid_data, batch_size=bs, shuffle=False, collate_fn=None)
-    test_loader = torch.utils.data.DataLoader(test_data, batch_size=bs, shuffle=False, collate_fn=None)
-
-
-    device = 'cuda' if torch.cuda.is_available() else 'cpu'
-    p_dict['device'] = device
-    accrual_model = AccrualPredictor(output_dim=50, alpha=0.2, device=device).to(device)
-    safety_model = SafetyPredictor(output_dim=50, device=device).to(device)
-    efficacy_model = EfficacyPredictor(output_dim=50, device=device).to(device)
-
-    model = {
-        'accrual_predictor': accrual_model,
-        'safety_predictor': safety_model,
-        'efficacy_predictor': efficacy_model,
-    }
-    if opt.task == 'CTP':
-        load_model(p_dict, model, keys=['accrual_predictor','safety_predictor', 'efficacy_predictor'], phase=opt.phase)
-
-    ctp_model = CTPPredictor(model['accrual_predictor'],model['safety_predictor'],model['efficacy_predictor'], output_dim=50, \
-                             hidden_dim=64, device=device).to(device)
-
-    model['ctp_predictor'] = ctp_model
-    load_model(p_dict, model, keys=['ctp_predictor'], phase=opt.phase)
-
-    
-    p_dict['save_cache_dir'] = '/home/xianhui/EHR_CTP/pretrained_model'
-    os.makedirs(p_dict['save_cache_dir'], exist_ok=True)
-    
-    optimizer = {
-        'accrual_predictor': torch.optim.Adam(model['accrual_predictor'].parameters(), opt.lr),
-        'safety_predictor': torch.optim.Adam(model['safety_predictor'].parameters(), opt.lr),
-        'efficacy_predictor': torch.optim.Adam(model['efficacy_predictor'].parameters(), opt.lr),
-        'ctp_predictor': torch.optim.Adam(model['ctp_predictor'].parameters(), opt.lr),
-    }
-
-    model['accrual_predictor'].fit(train_data, valid_data)
-    model['ctp_predictor'].fit(train_data, valid_data)
-    
+    subsets = [c for n in range(len(agents) + 1) for c in itertools.combinations(agents, n)]
+    if a.only_full:
+        subsets = [tuple(agents)]
+    for sub in subsets:                                 # stage 2
+        name = "+".join(sub) if sub else "none"
+        if os.path.exists(os.path.join(run, f"pred_ctp_{name}.csv")):   # resume
+            continue
+        factors = {}
+        for ag in sub:
+            factors[ag] = make_factor(ag, data.codes, device, data.ehr_dim)
+            factors[ag].load_state_dict(states[ag])
+        m = CTPPredictor(data.codes, device, factors, data.extra_dims).to(device)
+        r, pred = fit(m, data, "label", lambda mod, b: mod(b)[0], a.epochs, a.lr, f"ctp[{name}]")
+        for ph, v in r.items():
+            res[f"ctp_{name}/phase_{ph}"] = v
+            print("RESULT", a.tag, ph, name, round(v["roc_auc"], 4), flush=True)
+        pred.to_csv(os.path.join(run, f"pred_ctp_{name}.csv"), index=False)
+        torch.save(m.state_dict(), os.path.join(run, f"ctp_{name}.pt"))
+        json.dump(res, open(res_path, "w"), indent=1)
+    print("ALL_DONE", a.tag, flush=True)
 
 
-    # Training and validation
-    for epoch_i in range(start_epoch, opt.epoch):
-        # p_dict['epoch'] = epoch_i
-        train_eval(train_loader, device, model, optimizer, p_dict, phase='train')
-        train_eval(valid_loader, device, model, optimizer, p_dict, phase='valid')                                                                                                                                                                                                                                                                                                                               
-    print('-'*40+'Evaluation'+'-'*40)
-    # # Evaluation on the test set    
-    model = {
-        'accrual_predictor': accrual_model,
-        'safety_predictor': safety_model,
-        'efficacy_predictor': efficacy_model,
-    }
-    if opt.task == 'CTP':
-        load_model(p_dict, model, keys=['accrual_predictor','safety_predictor', 'efficacy_predictor'],phase=opt.phase)
-        ctp_model = CTPPredictor(model['accrual_predictor'],model['safety_predictor'],model['efficacy_predictor'], output_dim=50, \
-                             hidden_dim=64, device=device).to(device)
-        model['ctp_predictor'] = ctp_model
-        load_model(p_dict, model, keys=['ctp_predictor'],phase=opt.phase)
-    else:
-        load_model(p_dict, model, keys=keys,phase=opt.phase)
-    
-    train_eval(test_loader, device, model, optimizer, p_dict, phase='test')
-
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()

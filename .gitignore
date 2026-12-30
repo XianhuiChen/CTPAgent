@@ -205,3 +205,13 @@ cython_debug/
 marimo/_static/
 marimo/_lsp/
 __marimo__/
+
+# CTPAgent: data, outputs, and model weights stay out of the repository
+data/*
+!data/README.md
+out/
+*.pt
+*.ckpt
+*.pkl
+logs/
+*.out
