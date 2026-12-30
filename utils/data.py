@@ -83,12 +83,24 @@ def load_ehr(trials, data_dir=DATA_DIR, feature_set="compact"):
     if not found:
         print(f"[EHR] no phase_<P>_ehr_only.csv in {data_dir}; falling back to target accrual only", flush=True)
         return None
-    ehr = pd.concat([pd.read_csv(f) for f in found], ignore_index=True)
+    frames, used = [], []
+    for f in found:                    # skip placeholder files (every EHR value 0 or empty)
+        x = pd.read_csv(f)
+        vals = x[[c for c in EHR_FEATURE_COLUMNS if c in x.columns]].apply(pd.to_numeric, errors="coerce").fillna(0)
+        if vals.empty or not vals.values.any():
+            print(f"[EHR] {os.path.basename(f)} has no non-zero EHR values (placeholder); skipped", flush=True)
+            continue
+        frames.append(x)
+        used.append(f)
+    if not frames:
+        print("[EHR] no usable EHR files; falling back to target accrual only", flush=True)
+        return None
+    ehr = pd.concat(frames, ignore_index=True)
     ehr["nctid"] = ehr["nctid"].astype(str)
     keep = ["nctid"] + [c for c in EHR_FEATURE_COLUMNS if c in ehr.columns]
     ehr = ehr[keep].drop_duplicates("nctid")
     missing = sorted(set(trials.nctid.astype(str)) - set(ehr.nctid))
-    print(f"[EHR] files: {', '.join(os.path.basename(f) for f in found)}; trials without EHR: {len(missing)} of {len(trials)}", flush=True)
+    print(f"[EHR] files: {', '.join(os.path.basename(f) for f in used)}; trials without EHR: {len(missing)} of {len(trials)}", flush=True)
     x = trials[["nctid", "target_accrual"]].astype({"nctid": str}).merge(ehr, on="nctid", how="left")
     has_row = x.nctid.isin(ehr.nctid).values
     x = add_ehr_engineered_features(x)

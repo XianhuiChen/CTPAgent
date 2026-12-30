@@ -54,12 +54,15 @@ def score(tag, nctids, agents):
                            diseases=r.disease_list, icd=r.icd_list, drugs=r.drug_list, smiles=r.smiles_list, start_date=r.start_date,
                            target_accrual=None if r.target_accrual != r.target_accrual else float(r.target_accrual),
                            ade=text["ade"].get(r.text_key, ""), moa=text["moa"].get(r.text_key, ""),
-                           overall=float(ctp(b)[0].item()), overall_threshold=met[f"ctp_{name}/phase_{r.ph}"]["threshold"],
+                           overall=float(ctp(b)[0].item()), overall_threshold=met.get(f"ctp_{name}/phase_{r.ph}", {}).get("threshold", 0.5),
                            ehr=data.ehr_summary(n))
                 for k, m in factors.items():
                     t = AGENT_TASK[k]
                     p = float(m(b)[1].item())
-                    thr = met[f"factor_{t}/phase_{r.ph}"]["threshold"]
+                    thr = met.get(f"factor_{t}/phase_{r.ph}", {}).get("threshold")
+                    if thr is None:   # factor task had one class in this phase (small runs only)
+                        print(f"[warn] no validation threshold for factor {t}, phase {r.ph}; using 0.5", flush=True)
+                        thr = 0.5
                     out.update({f"score_{t}": p, f"threshold_{t}": thr, f"binary_{t}": int(p >= thr)})
             res[f"{n}_{r.ph}"] = out
             print(json.dumps({k: v for k, v in out.items() if k not in ("ade", "moa")}, default=str), flush=True)
