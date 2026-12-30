@@ -2,17 +2,15 @@
 
 ## Abstract
 
-Clinical trials are essential for drug development but are often hindered by lengthy timelines and high costs, and
-many trials end early because of insufficient recruitment, safety concerns, or lack of efficacy. CTPAgent is a
-multi-agent framework for clinical trial outcome prediction that models these three factors explicitly. A cohort
-retrieval agent assesses recruitment feasibility from the trial's eligibility criteria, its planned enrollment, and
-the eligible population in electronic health records (EHRs); an adverse drug event (ADE) retrieval agent and a
-mechanism of action (MOA) retrieval agent gather evidence on drug safety and efficacy; an outcome predictor combines
-the three factor representations with the trial embedding; and a reasoning agent explains the prediction in a
-structured report. All agents run on a local open-weight large language model (Qwen3.5-9B), so trial and patient
-data stay on premises. On 26,732 trials from TrialPanorama, CTPAgent reached ROC-AUCs of 0.832, 0.837, and 0.836 in
-phases I, II, and III. An interactive web interface lets trialists refine the retrieved evidence, adjust trial
-parameters, and inspect the reports.
+**Background:** Clinical trials may end early because of poor recruitment, safety concerns, or lack of efficacy. Trial protocols alone provide limited information about the availability of eligible participants and prior evidence on the study drug.
+
+**Objective:** We aimed to determine whether combining trial protocols with electronic health records and pharmacological evidence could improve prediction of clinical trial outcomes across phases I, II, and III.
+
+**Methods:** We developed CTPAgent, a multiagent framework that retrieves information on eligible participants, adverse drug events, and drug mechanisms of action. An outcome predictor combines these signals, and a reasoning agent generates a report. We evaluated the framework on 26,732 drug trials from ClinicalTrials.gov in the TrialPanorama database. We compared models by phase and summarized performance over 100 bootstrap samples of the test set.
+
+**Results:** For phases I, II, and III, respectively, the areas under the receiver operating characteristic curve were 0.881, 0.904, and 0.906 for recruitment, 0.620, 0.536, and 0.472 for safety, and 0.648, 0.625, and 0.666 for efficacy. For overall trial outcomes, the corresponding values were 0.832, 0.837, and 0.836. CTPAgent achieved higher discrimination than the comparison models in all three phases; the best comparison model achieved 0.665, 0.654, and 0.706. Most of the gain came from the cohort retrieval agent.
+
+**Conclusions:** CTPAgent predicted recruitment more accurately than safety or efficacy. The cohort retrieval agent accounted for most of the improvement in overall discrimination, and the safety and efficacy agents added smaller gains in phases II and III. Prospective evaluation is needed to determine whether the reports improve trial planning.
 
 ## Requirements
 
