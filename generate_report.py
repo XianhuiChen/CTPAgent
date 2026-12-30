@@ -18,7 +18,7 @@ from config import LLM_PATH, OUT_DIR
 
 def score(tag, nctids, agents):
     import torch
-    from models import CTPPredictor, make_factor
+    from models.predictor import CTPPredictor, make_factor
     from utils.data import AGENT_TASK, PooledData
 
     run = os.path.join(OUT_DIR, "runs", tag)

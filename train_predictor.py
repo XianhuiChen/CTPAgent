@@ -29,7 +29,7 @@ import numpy as np
 import torch
 
 from config import DATA_DIR, OUT_DIR
-from models import CTPPredictor, make_factor
+from models.predictor import CTPPredictor, make_factor
 from utils.data import AGENT_TASK, PHASES, PooledData
 from utils.evaluation import best_threshold, metrics, subgroup_auc
 
