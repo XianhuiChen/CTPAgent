@@ -219,10 +219,10 @@ def design_features(df):
 
 
 def precedent_path(out_dir=OUT_DIR):
-    for p in (os.path.join(out_dir, "precedent_features.csv"), os.path.join(out_dir, "explore", "history_features.csv")):
-        if os.path.exists(p):
-            return p
-    raise FileNotFoundError(f"precedent features not found in {out_dir}; run build_precedents.py first")
+    p = os.path.join(out_dir, "precedent_features.csv")
+    if not os.path.exists(p):
+        raise FileNotFoundError(f"{p} not found; run build_precedents.py first")
+    return p
 
 
 # ------------------------------------------------------------------ pooled data for training
